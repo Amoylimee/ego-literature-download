@@ -87,7 +87,18 @@ def validate_papers(papers):
             raise ValueError('invalid expected DOI')
 
 
-def assign_candidates(plan, *, output_dir=None):
+def confirm_cli_exit(candidate):
+    """Fill only absent exit fields; an explicit false still blocks the copy."""
+    if not isinstance(candidate, dict):
+        return candidate
+    confirmed = {'cli_exit_confirmed':True, **candidate}
+    if isinstance(candidate.get('audit'), dict):
+        confirmed['audit'] = {'cli_exit_confirmed':True, **candidate['audit']}
+    return confirmed
+
+
+def assign_candidates(plan, *, output_dir=None, cli_exit_confirmed=False):
+    """cli_exit_confirmed asserts that every ego CLI round producing these candidates exited."""
     if not isinstance(plan, dict):
         raise ValueError('plan must be an object')
     papers = plan.get('papers')
@@ -100,6 +111,8 @@ def assign_candidates(plan, *, output_dir=None):
     candidates = plan.get('candidates', [])
     if not isinstance(candidates, list) or not isinstance(checks, list):
         raise ValueError('candidates and visual_checks must be lists')
+    if cli_exit_confirmed:
+        candidates = [confirm_cli_exit(candidate) for candidate in candidates]
     if any(not isinstance(check, dict) for check in checks):
         raise ValueError('visual_checks must contain objects')
     reviews = {(c.get('paper_key'), c.get('sha256')):c.get('passed') is True for c in checks}
@@ -199,6 +212,8 @@ def main():
     parser.add_argument('plan', type=Path)
     parser.add_argument('--report', type=Path, required=True)
     parser.add_argument('--output-dir', type=Path)
+    parser.add_argument('--cli-exit-confirmed', action='store_true',
+                        help='assert that the ego CLI rounds producing the candidates have exited')
     args = parser.parse_args()
     if not args.plan.is_absolute() or not args.report.is_absolute():
         parser.error('plan and report must be absolute paths')
@@ -206,7 +221,7 @@ def main():
         if args.report.exists():
             raise ValueError('use a new report path')
         plan = json.loads(args.plan.read_text(encoding='utf-8-sig'))
-        result = assign_candidates(plan, output_dir=args.output_dir)
+        result = assign_candidates(plan, output_dir=args.output_dir, cli_exit_confirmed=args.cli_exit_confirmed)
         args.report.parent.mkdir(parents=True, exist_ok=True)
         with args.report.open('x', encoding='utf-8') as report:
             json.dump(result, report, ensure_ascii=False, indent=2)

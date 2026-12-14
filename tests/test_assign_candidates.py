@@ -159,6 +159,27 @@ class AssignmentTests(unittest.TestCase):
         a['cli_exit_confirmed'] = True
         self.assertEqual(self.run_plan([a], visual)['papers'][0]['status'], 'verified')
 
+    def test_exit_flag_fills_absent_fields_but_never_overrides_explicit_false(self):
+        a = self.candidate('sdk.pdf', 'Article alpha\nDOI: 10.1234/a')
+        a.update(completion_evidence='sdk_saveAs', round_exit_required=False)
+        self.assertEqual(self.run_plan([a], cli_exit_confirmed=True)['papers'][0]['status'], 'auto_verified')
+        self.assertNotIn('cli_exit_confirmed', a)
+        self.assertEqual(self.run_plan([{**a, 'cli_exit_confirmed':False}], cli_exit_confirmed=True)
+                         ['papers'][0]['status'], 'provenance_pending')
+        failed = {**a, 'capture_status':'capture_failed', 'round_exit_required':True}
+        self.assertEqual(self.run_plan([failed], cli_exit_confirmed=True)['papers'][0]['status'],
+                         'provenance_pending')
+
+    def test_exit_flag_completes_audited_batch_recovery(self):
+        a = self.candidate('recovered.pdf', 'Article alpha\nDOI: 10.1234/a')
+        a.update(completion_evidence='audited_batch_ui_completed', source_path='browser-path',
+                 receipt_id='r1', audit={'source_attempt':'batch-1', 'new_record_ids':['r1'],
+                 'attempt_started_ms':10000, 'attempt_ended_ms':20000,
+                 'record':{'id':'r1','state':'completed','removed':False,'started_ms':11000,
+                           'file_path':'browser-path','total_bytes':Path(a['candidate_path']).stat().st_size}})
+        self.assertEqual(self.run_plan([a])['papers'][0]['status'], 'provenance_pending')
+        self.assertEqual(self.run_plan([a], cli_exit_confirmed=True)['papers'][0]['status'], 'auto_verified')
+
     def test_independent_valid_copy_can_supply_provenance_for_same_hash(self):
         a = self.candidate('good.pdf', 'Article alpha\nDOI: 10.1234/a')
         late_path = self.root/'late.pdf'

@@ -91,6 +91,14 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(result['identity_status'], 'matched')
         self.assertEqual(result['primary_dois'], ['10.1371/journal.pone.0260000'])
 
+    def test_ieee_doi_labels_in_body_are_primary(self):
+        filler = '\n'.join(f'Body line {i}' for i in range(20))
+        for label in ['DOI. No. ', 'Digital Object Identifier ']:
+            with self.subTest(label=label):
+                result = self.check([f'Expected paper title\n{filler}\n{label}10.1234/requested\n{filler}'])
+                self.assertEqual(result['primary_dois'], ['10.1234/requested'])
+                self.assertTrue(result['doi_match'])
+
     def test_inline_body_citation_is_not_a_primary_doi(self):
         result = self.check(['Expected paper title\nEarlier work (DOI: 10.1234/other) supports this.'])
         self.assertTrue(result['identity_match'])

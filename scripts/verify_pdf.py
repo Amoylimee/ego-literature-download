@@ -16,7 +16,9 @@ def normalized(text):
 
 DOI = re.compile(r'10\.\d{4,9}/[^\s<>"\u201c\u201d]+', re.I)
 REFERENCES = re.compile(r'^\s*(?:\d+[.\s]+)?(?:references(?:\s+and\s+notes)?|bibliography|literature cited|参考文献)\s*[:：]?\s*$', re.I)
-DOI_PREFIX = re.compile(r'^\s*(?:doi\s*[:：]?\s*)?(?:https?://(?:dx\.)?doi\.org/)?\s*$', re.I)
+# Standalone labels such as "DOI:", IEEE's "DOI. No." and "Digital Object Identifier".
+DOI_PREFIX = re.compile(r'^\s*(?:(?:doi|digital\s+object\s+identifier)\.?\s*(?:no\.?\s*)?[:：]?\s*)?'
+                        r'(?:https?://(?:dx\.)?doi\.org/)?\s*$', re.I)
 RESOLVER = re.compile(r'https?://(?:dx\.)?doi\.org/\s*$', re.I)
 
 
