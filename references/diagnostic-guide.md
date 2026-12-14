@@ -4,7 +4,7 @@ Read when a paper fails, stalls, or yields an uncertain file. This adapts InstSc
 
 ## Inspect before retrying
 
-1. Pause actions on the affected paper and inspect it in its current TaskSpace. Note the last completed step, current page, displayed error, and whether a local file exists. Separate the article, login popup, and PDF viewer so a stale tab does not determine the result. For a wrong-document candidate during concurrent work, isolate that candidate and inspect its source; pause other work only if the observed issue could affect it too.
+1. Inspect the affected paper in its current TaskSpace. Note the last completed step, current page, displayed error, and whether a local file exists. Pause publisher traffic immediately on an explicit limit or access restriction. Pause the batch queue on an unexpected interrupted or invalid PDF while inspecting the current evidence. Resume on a new approved round after the user confirms the affected access can continue.
 2. Use the current snapshot to identify the state; inspect a screenshot when the visible challenge, viewer, or error needs visual confirmation. For an apparent navigation timeout, inspect the resulting page before replaying the navigation.
 3. Choose a status from the table below and write the corresponding `next_action`. Keep file outcome and evidence source separate using [evidence record](evidence-record.md).
 
@@ -14,7 +14,8 @@ Read when a paper fails, stalls, or yields an uncertain file. This adapts InstSc
 | Login or institution selection is needed | `auth_required` | Follow the visible institution route; hand off credentials to the user |
 | OTP or a verification cannot be completed through the normal ego flow below | `human_verification_required` | Record the attempted action and result; hand off the same TaskSpace |
 | Explicit journal/article subscription or entitlement denial | `access_unavailable` | Record the affected route; consider another available institution entry only within the stop rules |
-| Explicit IP restriction/account lock, or access denial whose cause is unclear | `access_denied` | Preserve the exact message; stop on explicit restrictions or repeated denial |
+| HTTP 429, `CPE00002` or visible rate limit | `rate_limited` | Stop the publisher queue and report the remaining papers |
+| Explicit IP restriction/account lock, or access denial whose cause is unclear | `access_denied` | Pause the affected traffic and preserve the displayed message |
 | Security/WAF block or verification loop persists after verification handling | `waf_blocked` | Stop this publisher attempt and preserve evidence |
 | Visible publisher content/server error | `publisher_error` | Record the error; retry later only when appropriate |
 | Recorded TaskSpace no longer exists or its Page cannot be acquired | `browser_state_unavailable` | Check the current inventory and continuation record; keep authentication and entitlement unknown until inspected |
@@ -71,7 +72,7 @@ A slow or aborted transfer is not a denial, and a denial is not a network fault.
 1. Identify the observed symptom and what decision the measurement should inform.
 2. When browser-path measurement is relevant, use a bounded byte-range read from the existing Page, record status, `Content-Range`, first-byte time and throughput, and discard the bytes. A probe is not a download candidate or identity evidence.
 3. Add a same-machine control only if it helps distinguish the specific suspected cause. Read the browser transport error when available; a failure in an unrelated diagnostic fetch does not establish that the actual download failed.
-4. Do not change global proxy, VPN or DNS settings as part of diagnosis. Use the evidence to choose a practical wait or concurrency for the next attempt and report what the measurement established and what remains unknown.
+4. Use the evidence to propose a longer interval or a smaller round if needed. Retain the current network route and confirm resumed access before trying again.
 
 ## Interpret identity evidence
 

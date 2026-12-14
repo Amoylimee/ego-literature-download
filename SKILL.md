@@ -2,7 +2,7 @@
 name: ego-literature-download
 description: Download and verify academic paper PDFs through Ego Lite. Use for paper-download requests by DOI, title, article URL, or list, including campus access, publisher or institutional login, school WebVPN, visible browser downloads, and PDF identity verification.
 metadata:
-  version: "0.6.0"
+  version: "0.6.1"
 ---
 
 # Literature downloads through ego lite
@@ -16,33 +16,41 @@ Operate and recover the browser exclusively through the current `ego-browser` CL
 ## Start
 
 1. Read the installed `ego-browser` skill and run `ego-browser skill`. Follow its current API and platform instructions; do not copy an old browser API example into a new task without checking it.
-2. Establish the paper identifier and an absolute output directory in the current task's environment. Resolve the actual installed skill and ego CLI locations on this machine; follow [portable paths](references/path-portability.md) when preparing script inputs. A DOI or article URL is enough to start; open it and act on the live page. Resolve a title only when it does not identify a unique paper. For lists, start independent papers without pre-classifying publishers, access routes, or groups. Choose parallelism from available browser capacity and the task; see [parallel workflow](references/parallel-workflow.md) when multiple workers are involved.
-3. Create one TaskSpace for the user goal and reuse its ID across rounds; explicitly requested parallel work may use separate spaces as described in the parallel workflow. Reuse the current ego profile and login. A new tab or TaskSpace is **not** a fresh profile or a new institutional login.
+2. Establish the paper identifier and an absolute output directory. Follow [portable paths](references/path-portability.md) to resolve the installed skill and ego CLI. For a single paper, open its DOI or article URL and proceed. For a list, count the papers and confirm the pace below before opening publisher pages.
+3. Use one TaskSpace for the goal and reuse its ID, profile and login across rounds.
 
 For institutional route selection or publisher-specific navigation, read [publisher routes](references/publisher-routes.md). For the required output fields and status definitions, read [evidence record](references/evidence-record.md).
 
-## Lists: one browser round
+## Confirm the pace for a list
 
-For two or more papers, run [`scripts/run_batch.mjs`](scripts/run_batch.mjs) instead of driving each paper through separate agent rounds. In the 2026-10-30 12-paper run, browser work and saves took seconds per paper, but 94% of the 25 minutes passed between tool calls. Fewer rounds matter more than any browser tweak.
+Before opening any article in a list, tell the user how many papers are pending and propose a concrete pace. Ask once for the round unless the user already gave compatible limits. For example, “There are 54 papers left. Shall I start with 20, open and download one paper at a time, and wait at least 60 seconds after each attempt before starting the next? I'll pause and report if access is restricted.” A routine single-paper request goes straight to the browser.
+
+Keep one paper active from article navigation through PDF capture. Wait at least 60 seconds after each attempt and cap the approved round at 20 attempts, including failed attempts and browser retries. Use stricter limits the user or the access provider specifies. Count across agents, tabs, TaskSpaces and access routes. The runner uses a shared queue on this machine because DOI redirects and PDF hosts can lead to the same publisher. While waiting for confirmation, prepare and deduplicate the list locally.
+
+## Run the confirmed list
+
+Use [`scripts/run_batch.mjs`](scripts/run_batch.mjs) for batches. Assign a unique round ID after confirmation and keep that ID and its limits for all continuations of the same round. Once the allowance is spent, get approval for the next round before assigning a new ID.
 
 1. Write `<runDir>/papers.json` as `[{"key":"zhou2025","doi":"10.…","title":"…"}]` in a new absolute run directory. Keys are portable file names; a title strengthens matching; an `https` article `url` may replace the DOI only together with a title.
-2. Run one foreground command whose wait budget covers the batch (Claude Code: Bash `timeout: 600000`; Codex: `yield_time_ms` of at least 600000). Do not background it and poll: each poll is another agent round.
+2. Start one browser command. Budget for the page loads, transfers and the intervals you confirmed. If the tool yields before the command exits, keep monitoring that command and read its checkpoints. A second command cannot run a parallel batch on the same machine.
 
    ```bash
    ego-browser nodejs <<'EOF'
    const {runBatch} = await import('<file URL of resolved skill root>/scripts/run_batch.mjs');
    const task = await taskSpace('<goal name>');
    console.log({space: task.spaceId});
-   await runBatch(task, '<absolute runDir>');
+   await runBatch(task, '<absolute runDir>', {
+     pacing: {roundId: '<unique approved round ID>', intervalMs: 60000, maxAttempts: 20},
+   });
    EOF
    ```
 
-   It opens up to four articles at a time, follows the observed PDF route (ScienceDirect `View PDF`, IEEE `stamp.jsp`, or the page's `citation_pdf_url`), waits for the viewer's Download control and saves viewers one at a time. It prints one short JSON line per paper and a summary, never page snapshots, and updates `status.json` after every paper and the matcher input `plan.json` at the end, both in `runDir`. When Ego hands control to the user (for example on a ScienceDirect challenge), the command prints only the hard-stop message and discards the script's output; read `status.json` instead.
-3. Act only on the summary:
-   - `needs_user`: Pages still showing a verification challenge. Try a visible, operable challenge as described under interruptions; for the rest, call `task.handOff()` once and give the user every listed Page label together. After confirmation, rerun the same command with `takeOverTaskSpace(<id>)` in place of `taskSpace(…)`. Saved papers are skipped, and cleared Pages are inspected without reloading. Use `takeOverTaskSpace` only after a user handoff; on a space the agent still owned it hung for minutes in testing, while `taskSpace(<id>)` resumed it at once.
-   - `needs_agent`: no recognized PDF route, or the viewer never exposed Download. Continue those papers with the single-paper flow below from their recorded Page labels.
-   - `halted: capture_failed`: saving stopped and completed browser download records were already copied into `recovered/`. If the command does not exit, stop only that exact ego CLI. Run the matcher before anything else; rerun with `runBatch(task, runDir, {only:[…]})` only for papers it still reports missing.
-   - `halted: paused_user_control`: hard stop. Wait for the user, then take over and rerun.
+   The runner follows the observed PDF route (ScienceDirect `View PDF`, IEEE `stamp.jsp`, or the page's `citation_pdf_url`) and completes one attempt before the next article. It writes `status.json` throughout and `plan.json` at the end. Ego may suppress script output when handing control to the user. Read the status file after the command exits.
+3. Use the summary to decide what comes next.
+   - `needs_user` or `halted: paused_user_control`: follow the authentication or verification instructions below. Resume the same TaskSpace and approved pace. Use `takeOverTaskSpace(<id>)` only after user handoff. Saved papers are skipped and cleared Pages are inspected without reloading.
+   - `halted: round_limit_reached`: match the saved papers and report the remainder. Confirm the next round before continuing.
+   - `halted: publisher_rate_limit`, `article_navigation_failed`, `pdf_unavailable`, or `capture_failed`: stop publisher traffic and report the stage, observed warning or failure, and pending count. For a capture failure, confirm CLI exit and match completed browser records already copied to `recovered/`. Inspect the existing page or local download evidence before any retry. After the user confirms access can resume and approves a new round, pass its new `roundId` with `resumeAfterPause: true` inside `pacing`. Use `only` to limit retries to missing papers.
+   - `needs_agent` with no batch halt: inspect the recorded Page for an unfamiliar route. Treat manual publisher actions as part of the same pace and attempt allowance. Use the single-paper actions below for the actual navigation and capture.
 4. After the command has actually exited, match the whole pool once and copy accepted files:
 
    ```text
@@ -55,7 +63,7 @@ For two or more papers, run [`scripts/run_batch.mjs`](scripts/run_batch.mjs) ins
 
 1. Open the DOI/article URL using the current browser session and inspect the page. Follow the visible route that is available, including campus access, an institution VPN, WebVPN, or retained publisher authentication. Use [publisher routes](references/publisher-routes.md) as prior evidence, not a prerequisite or exhaustive support list. When WebVPN is needed, use its actual portal entry and produced URLs rather than inventing rewritten hosts.
 2. Confirm the article's title and DOI on the visible page. Inspect the access control or institution menu when relevant. Record institutional recognition separately from open-access status: recognition alone does not prove the paper requires a subscription.
-3. Arm the download event before clicking the visible PDF control, then save in the same round, or use `captureViewer`. Prepare other papers while viewers load, but save one viewer at a time: concurrent SDK saves have twice attached another paper's file and stalled finalization, while a serial save from a loaded viewer takes under two seconds. For lists, use the batch runner above; the other [batch tools](references/batch-download-tools.md) cover native record collection and multi-agent pools. Pass the server's declared byte total as `expectedBytes` when available and useful for detecting truncation. Give the user brief progress updates as pages resolve: report the observed state, action taken, result, and what is still running or blocked. A failed paper should not stop independent papers.
+3. Arm the download event before clicking the visible PDF control, then save in the same round, or use `captureViewer`. Finish the current attempt before opening another paper. Use the paced runner for lists and the [batch tools](references/batch-download-tools.md) for local record recovery. Pass an already observed server byte total as `expectedBytes` when available. Report progress and outstanding items briefly.
 4. Record the observed route and any intervention. Do not store signed PDF URLs, cookies, credentials, SSO tickets, or entire browser state in the manifest. Preserve screenshots locally only when they contain no unnecessary personal information.
 
 Keep browser output small: print a snapshot only to choose an unfamiliar target, and print short structured state otherwise. Read references only when their situation occurs.
@@ -78,7 +86,7 @@ When visual review is needed, inspect the first article page in the browser or a
 
 - For a webpage verification challenge, follow [verification handling](references/diagnostic-guide.md#handle-webpage-verification): inspect the page, operate visible steps through ego's documented Page APIs, and re-observe after each step. A verification page alone does not require human handoff. Continue the same Elsevier paper when the challenge presents a usable next step; hand off only when it is unreadable, needs user-only input, or loops without progress. Record whether the agent or user acted; do not change fingerprints to evade a block.
 - When credentials, OTP, browser-owned permission prompts, or an unresolved verification require the user, record the [continuation checkpoint](references/evidence-record.md#continuation-checkpoint), hand off the same TaskSpace and state the exact action. After confirmation, follow [authentication continuation](references/diagnostic-guide.md#resume-after-user-authentication); a missing space does not establish login failure.
-- On an explicit IP restriction, account lock, or repeated access denial, stop that publisher attempt and record the displayed error. Do not repeatedly reload, create another space, or switch exits to evade it.
+- On the first rate limit or access restriction (including HTTP 429 or `CPE00002`), stop requests to the affected publisher immediately. Pause the queue at the first unexpected truncated, interrupted or unreadable PDF response and inspect the current evidence. Keep verified files and return the remaining queue to the user. Resume on a newly approved round after access has been checked.
 - A single unexpected navigation merits inspection of the current page before any retry. Do not clear the user's profile, change global proxy/VPN settings, or restart the browser as a routine download step.
 - If the user pauses a publisher, exclude its pages from testing until they explicitly resume it. Continue independent skill work or other requested publishers.
 

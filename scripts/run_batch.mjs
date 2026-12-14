@@ -1,10 +1,8 @@
-// Download a DOI list in one ego round. Article pages and viewers are prepared
-// in parallel; loaded viewers are saved one at a time because concurrent SDK
-// saves attached the wrong file and stalled finalization (2026-10-30 batch).
-// Items needing a person or a judgment call are returned, not retried.
-import {mkdir, open, readFile, rename, writeFile} from 'node:fs/promises';
+// Run an approved batch one paper at a time, including article and PDF access.
+import {mkdir, open} from 'node:fs/promises';
 import {isAbsolute, join} from 'node:path';
 import {setTimeout as pause} from 'node:timers/promises';
+import {readJson, validatePacing, withBatchPacing, writeJson} from './batch_pacing.mjs';
 import {captureViewer} from './capture_viewer.mjs';
 import {assertDownloadsPageCompatible, readDownloadRecords} from './collect_downloads.mjs';
 import {persistCandidate} from './persist_candidate.mjs';
@@ -19,14 +17,20 @@ const BLANK = new Set(['', 'about:blank', 'chrome://newtab/', 'chrome://new-tab-
 const RESUMABLE = new Set(['human_verification_required', 'needs_agent', 'paused_user_control', 'skipped_halted']);
 const CHALLENGE_GRACE_MS = 12_000;
 
-// Runs inside the Page: identity, challenge and observed PDF-route hints only.
+// Runs inside the Page and returns only structured evidence.
 export function inspectInPage() {
   const meta = name => document.querySelector(`meta[name="${name}" i]`)?.content?.trim() || null;
   const text = `${document.title} ${(document.body?.innerText ?? '').slice(0, 3000)}`;
+  const responseStatus = performance.getEntriesByType('navigation')[0]?.responseStatus;
+  const rateLimit = responseStatus === 429 ? 'http_429'
+    : /\bCPE00002\b/i.test(text) ? 'CPE00002'
+    : /too many requests|there was a problem providing the content you requested|account (?:is |has been )?locked|ip address (?:is |has been )?blocked/i.test(text)
+      ? 'publisher_access_warning' : null;
   return {
     title: meta('citation_title') || meta('dc.title')
       || document.querySelector('h1')?.innerText?.trim() || document.title || null,
     doi: meta('citation_doi') || meta('prism.doi') || meta('dc.identifier') || null,
+    rate_limit: rateLimit,
     challenge: /verify you are human|are you a robot|just a moment|checking your browser|人机验证/i.test(text)
       || !!document.querySelector('iframe[src*="challenges.cloudflare.com"], .cf-turnstile, #challenge-form'),
     view_pdf: !!document.querySelector('a[aria-label="View PDF. Opens in a new window."]'),
@@ -42,11 +46,14 @@ const safe = error => text(error).replace(/https?:\/\/\S+/g, '[url]').split('\n'
 const safeUrl = value => { try { const u = new URL(value); return u.origin + u.pathname; } catch { return null; } };
 
 class Paused extends Error {}
-const guard = error => { if (USER_CONTROL.test(text(error))) throw new Paused(); };
-
-function serial() {
-  let tail = Promise.resolve();
-  return work => { const run = tail.then(work); tail = run.catch(() => {}); return run; };
+class RateLimited extends Error {}
+function guard(error) {
+  if (USER_CONTROL.test(text(error))) throw new Paused();
+  if (error instanceof RateLimited) throw error;
+  if (/\bCPE00002\b/i.test(text(error))) throw new RateLimited('CPE00002');
+  if (error?.status === 429 || /\bHTTP\s+429\b|\b429\s+Too Many Requests\b/i.test(text(error))) {
+    throw new RateLimited('http_429');
+  }
 }
 
 function validate(papers) {
@@ -62,17 +69,16 @@ function validate(papers) {
   }
 }
 
-async function writeJson(path, value) {
-  const temporary = `${path}.tmp`;
-  await writeFile(temporary, JSON.stringify(value, null, 2) + '\n');
-  await rename(temporary, path);
-}
-
-async function startsWithPdf(path) {
+async function hasPdfEnvelope(path) {
   const handle = await open(path, 'r');
   try {
-    const {buffer, bytesRead} = await handle.read(Buffer.alloc(5), 0, 5, 0);
-    return bytesRead === 5 && buffer.toString() === '%PDF-';
+    const header = Buffer.alloc(5);
+    await handle.read(header, 0, header.length, 0);
+    if (header.toString() !== '%PDF-') return false;
+    const {size} = await handle.stat();
+    const tail = Buffer.alloc(Math.min(size, 2048));
+    await handle.read(tail, 0, tail.length, size - tail.length);
+    return tail.includes('%%EOF');
   } finally { await handle.close(); }
 }
 
@@ -81,22 +87,28 @@ async function startsWithPdf(path) {
 // skips saved papers and resumes Pages left for the user or agent; `only`
 // limits a rerun to the listed keys.
 export async function runBatch(task, runDir, {
-  concurrency = 4, articleTimeoutMs = 30_000, viewerTimeoutMs = 90_000, idleTimeoutMs = 45_000,
-  only = null, log = line => console.log(JSON.stringify(line)), readRecords = readDownloadRecords,
+  concurrency = 1, pacing = null, only = null, ...options
 } = {}) {
   if (!isAbsolute(runDir)) throw new TypeError('runDir must be absolute');
+  if (concurrency !== 1) throw new TypeError('Ego batch downloads allow one active paper at a time');
   if (only !== null && !Array.isArray(only)) throw new TypeError('only must be a list of paper keys');
-  const papers = JSON.parse(await readFile(join(runDir, 'papers.json'), 'utf8'));
+  const papers = await readJson(join(runDir, 'papers.json'), null);
   validate(papers);
+  const policy = validatePacing(pacing, papers.length);
+  return withBatchPacing(policy, pacer => runPacedBatch(task, runDir, papers, pacer, {only, ...options}));
+}
+
+async function runPacedBatch(task, runDir, papers, pacer, {
+  articleTimeoutMs = 30_000, viewerTimeoutMs = 90_000, idleTimeoutMs = 45_000,
+  only, log = line => console.log(JSON.stringify(line)), readRecords = readDownloadRecords,
+}) {
   const statusPath = join(runDir, 'status.json');
-  const status = await readFile(statusPath, 'utf8').then(JSON.parse, () => ({papers:{}, recovered:[], runs:[]}));
+  const status = await readJson(statusPath, {papers:{}, recovered:[], runs:[]});
   await mkdir(join(runDir, 'candidates'), {recursive:true});
   const started = Date.now(), runId = `batch-${started}`;
-  const openLock = serial(), saveLock = serial(), writeLock = serial();
-  const saveStatus = () => writeLock(() => writeJson(statusPath, status));
+  const saveStatus = () => writeJson(statusPath, status);
   let halted = null;
 
-  // Callers hold openLock so a popup diff never sees another worker's new Page.
   const claimed = new Set();
   async function freshPage() {
     for (const page of await task.pages()) {
@@ -116,12 +128,24 @@ export async function runBatch(task, runDir, {
   }
 
   async function navigate(page, url) {
-    try { await page.goto(url, {timeout:articleTimeoutMs, waitUntil:'domcontentloaded'}); return null; }
-    catch (error) { guard(error); return safe(error); }
+    try {
+      const response = await page.goto(url, {timeout:articleTimeoutMs, waitUntil:'domcontentloaded'});
+      if (response?.status === 429) throw new RateLimited('http_429');
+      return null;
+    } catch (error) { guard(error); return safe(error); }
   }
 
   async function inspect(page) {
-    try { return await page.evaluate(inspectInPage); } catch (error) { guard(error); return null; }
+    let info;
+    try { info = await page.evaluate(inspectInPage); }
+    catch (error) { guard(error); return null; }
+    if (info?.rate_limit) throw new RateLimited(info.rate_limit);
+    return info;
+  }
+
+  function stop(reason) {
+    halted = reason;
+    pacer.hold(reason);
   }
 
   // Poll probe() until ready, the deadline passes, or a challenge outlasts its grace.
@@ -139,31 +163,30 @@ export async function runBatch(task, runDir, {
     }
   }
 
-  async function openViewer(page, info) {
+  async function openViewer(page, info, record) {
     if (info.route !== 'view_pdf') {
-      const viewer = await openLock(freshPage);
+      const viewer = await freshPage();
+      record.viewer_page = viewer.label;
       return {viewer, navigationError:await navigate(viewer, info.route === 'stamp' ? info.stamp_href : info.pdf_url)};
     }
-    return openLock(async () => {
-      const before = new Set((await task.tabs()).map(tab => tab.targetId));
-      let label = null;
-      try { label = (await page.click(VIEW_PDF, {label:'Open article PDF'}))?.popups?.[0]?.label ?? null; }
-      catch (error) {
-        guard(error);
-        // The runtime can register the popup and still throw "already page pN".
-        label = text(error).match(ALREADY_PAGE)?.[1] ?? null;
-        if (!label) throw error;
-      }
-      for (let i = 0; !label && i < 20; i++) {
-        const added = (await task.tabs()).filter(tab => !before.has(tab.targetId));
-        if (added.length > 1) throw new Error('ambiguous_pdf_popup');
-        if (added.length === 1) label = added[0].label ?? (await task.adopt(added[0].page)).label;
-        else await pause(500);
-      }
-      if (!label) throw new Error('pdf_popup_not_found');
-      claimed.add(label);
-      return {viewer:task.page(label), navigationError:null};
-    });
+    const before = new Set((await task.tabs()).map(tab => tab.targetId));
+    let label = null;
+    try { label = (await page.click(VIEW_PDF, {label:'Open article PDF'}))?.popups?.[0]?.label ?? null; }
+    catch (error) {
+      guard(error);
+      // The runtime can register the popup and still throw "already page pN".
+      label = text(error).match(ALREADY_PAGE)?.[1] ?? null;
+      if (!label) throw error;
+    }
+    for (let i = 0; !label && i < 20; i++) {
+      const added = (await task.tabs()).filter(tab => !before.has(tab.targetId));
+      if (added.length > 1) throw new Error('ambiguous_pdf_popup');
+      if (added.length === 1) label = added[0].label ?? (await task.adopt(added[0].page)).label;
+      else await pause(500);
+    }
+    if (!label) throw new Error('pdf_popup_not_found');
+    claimed.add(label);
+    return {viewer:task.page(label), navigationError:null};
   }
 
   async function attempt(paper, prior, record, own) {
@@ -173,9 +196,13 @@ export async function runBatch(task, runDir, {
     else {
       // After a user clears a challenge, inspect the same Page instead of reloading it.
       const reused = resumable ? await existing(prior.article_page) : null;
-      const page = reused ?? (own.page ??= await openLock(freshPage));
+      const page = reused ?? (own.page ??= await freshPage());
       record.article_page = page.label;
       const navigationError = reused ? null : await navigate(page, paper.url ?? `https://doi.org/${paper.doi.trim()}`);
+      if (navigationError) {
+        stop('article_navigation_failed');
+        return {state:'needs_agent', stage:'article', reason:navigationError};
+      }
       const article = await waitFor(async () => {
         const info = await inspect(page);
         if (info) info.route = routeOf(info);
@@ -187,14 +214,19 @@ export async function runBatch(task, runDir, {
       record.timing.article_ready_ms = Date.now() - started;
       if (!article.ready) {
         return info?.challenge ? {state:'human_verification_required', stage:'article'}
-          : {state:'needs_agent', stage:'article', reason:navigationError ?? 'no_pdf_route'};
+          : {state:'needs_agent', stage:'article', reason:'no_pdf_route'};
       }
-      if (halted) return {state:'skipped_halted'};
-      const opened = await openViewer(page, info);
+      record.stage = 'pdf';
+      const opened = await openViewer(page, info, record);
       viewer = opened.viewer;
-      if (opened.navigationError) record.viewer_navigation = opened.navigationError;
+      if (opened.navigationError) {
+        stop('pdf_unavailable');
+        return {state:'needs_agent', stage:'pdf', reason:opened.navigationError};
+      }
     }
+    record.stage = 'pdf';
     record.viewer_page = viewer.label;
+    await inspect(viewer);
     const loaded = await waitFor(async () => {
       try {
         await viewer.waitForSelector(DOWNLOAD_CONTROL, {state:'visible', timeout:2_000});
@@ -203,24 +235,25 @@ export async function runBatch(task, runDir, {
     }, viewerTimeoutMs);
     record.timing.viewer_ready_ms = Date.now() - started;
     if (!loaded.ready) {
-      return loaded.info?.challenge ? {state:'human_verification_required', stage:'pdf'}
-        : {state:'needs_agent', stage:'pdf', reason:'viewer_not_ready'};
+      if (loaded.info?.challenge) return {state:'human_verification_required', stage:'pdf'};
+      stop('pdf_unavailable');
+      return {state:'needs_agent', stage:'pdf', reason:'viewer_not_ready'};
     }
     const candidatePath = join(runDir, 'candidates', `${paper.key}-a${record.attempt}.pdf`);
-    const result = await saveLock(async () => halted ? null
-      : captureViewer(viewer, DOWNLOAD_CONTROL, candidatePath, {idleTimeoutMs}));
-    if (!result) return {state:'skipped_halted', stage:'pdf'};
+    const result = await captureViewer(viewer, DOWNLOAD_CONTROL, candidatePath, {idleTimeoutMs});
     record.timing.saved_ms = Date.now() - started;
     record.capture = {capture_status:result.capture_status, failure_reason:result.failure_reason ?? null,
       elapsed_ms:result.elapsed_ms, round_exit_required:result.round_exit_required,
       cancel_status:result.cancel_status, cancel_error_kind:result.cancel_error_kind};
     if (result.capture_status !== 'saved_candidate') {
-      // Stop further saves: a stalled saveAs may still be running in this round.
-      halted ??= 'capture_failed';
+      stop('capture_failed');
+      await inspect(viewer);
       return {state:'capture_failed', stage:'pdf', reason:result.failure_reason ?? 'capture_failed'};
     }
-    if (!await startsWithPdf(candidatePath).catch(() => false)) {
-      return {state:'capture_failed', stage:'pdf', reason:'saved_file_not_pdf'};
+    if (!await hasPdfEnvelope(candidatePath).catch(() => false)) {
+      stop('capture_failed');
+      await inspect(viewer);
+      return {state:'capture_failed', stage:'pdf', reason:'incomplete_or_invalid_pdf'};
     }
     await viewer.close().catch(guard);
     claimed.delete(viewer.label);
@@ -229,34 +262,43 @@ export async function runBatch(task, runDir, {
   }
 
   const queue = papers.filter(p => status.papers[p.key]?.state !== 'saved' && (!only || only.includes(p.key)));
-  async function worker() {
-    const own = {page:null};
-    for (let paper; (paper = queue.shift());) {
-      const prior = status.papers[paper.key];
-      if (halted) {
-        // Keep an earlier record (and its open Pages) untouched for the rerun.
-        status.papers[paper.key] ??= {key:paper.key, doi:paper.doi ?? null, attempt:0, run_id:runId, state:'skipped_halted'};
-        log({key:paper.key, state:'skipped_halted'});
-        continue;
-      }
-      const record = {key:paper.key, doi:paper.doi ?? null, attempt:(prior?.attempt ?? 0) + 1,
-        run_id:runId, timing:{start_ms:Date.now() - started}};
+  const own = {page:null};
+  for (const paper of queue) {
+    const prior = status.papers[paper.key];
+    if (!halted && pacer.remaining === 0) halted = 'round_limit_reached';
+    if (halted) {
+      // Keep an earlier record (and its open Pages) untouched for the rerun.
+      status.papers[paper.key] ??= {key:paper.key, doi:paper.doi ?? null, attempt:0, run_id:runId, state:'skipped_halted'};
+      log({key:paper.key, state:'skipped_halted'});
+      continue;
+    }
+    const record = {key:paper.key, doi:paper.doi ?? null, attempt:(prior?.attempt ?? 0) + 1,
+      run_id:runId, stage:'article', timing:{}};
+    await pacer.attempt(async () => {
+      record.timing.start_ms = Date.now() - started;
       try { Object.assign(record, await attempt(paper, prior, record, own)); }
       catch (error) {
-        if (error instanceof Paused) { halted = 'paused_user_control'; record.state = 'paused_user_control'; }
-        else Object.assign(record, {state:'error', reason:safe(error)});
+        if (error instanceof Paused) {
+          halted ??= 'paused_user_control';
+          record.state = 'paused_user_control';
+        } else if (error instanceof RateLimited) {
+          stop('publisher_rate_limit');
+          Object.assign(record, {state:'rate_limited', reason:error.message});
+        } else {
+          if (record.stage === 'pdf' && !halted) stop('pdf_unavailable');
+          Object.assign(record, {state:'error', reason:safe(error)});
+        }
       }
       // A Page left for the user or agent is not reused for the next paper.
       if (record.state !== 'saved' && own.page?.label === record.article_page) own.page = null;
-      status.papers[paper.key] = JSON.parse(JSON.stringify(record));
+      status.papers[paper.key] = record;
       await saveStatus();
-      const {key, state, stage, reason, article_page, viewer_page, bytes} = record;
-      log({key, state, stage, reason, page:viewer_page ?? article_page, bytes,
-        ms:Date.now() - started - record.timing.start_ms});
-    }
-    if (own.page && !halted) { await own.page.close().catch(() => {}); claimed.delete(own.page.label); }
+    });
+    const {key, state, stage, reason, article_page, viewer_page, bytes} = record;
+    log({key, state, stage, reason, page:viewer_page ?? article_page, bytes,
+      ms:Date.now() - started - record.timing.start_ms});
   }
-  await Promise.all(Array.from({length:Math.max(1, Math.min(concurrency, queue.length))}, worker));
+  if (own.page) await own.page.close().catch(() => {});
 
   // Completed browser records are the fast recovery source after a failed save:
   // copy them now instead of clicking an old viewer again (that returned HTML).
@@ -266,7 +308,7 @@ export async function runBatch(task, runDir, {
     const known = new Set(status.recovered.map(c => c.receipt_id));
     let recordsPage = null;
     try {
-      recordsPage = await openLock(freshPage);
+      recordsPage = await freshPage();
       await recordsPage.goto('chrome://downloads/', {timeout:10_000});
       await assertDownloadsPageCompatible(recordsPage);
       const rows = (await readRecords(recordsPage, [])).filter(r => r.started_ms >= started - 2_000);
@@ -286,7 +328,7 @@ export async function runBatch(task, runDir, {
     finally { await recordsPage?.close().catch(() => {}); }
   }
 
-  status.runs.push({run_id:runId, started_ms:started, ended_ms:Date.now(), concurrency, halted});
+  status.runs.push({run_id:runId, started_ms:started, ended_ms:Date.now(), concurrency:1, pacing:pacer.report, halted});
   await saveStatus();
   const records = papers.map(p => status.papers[p.key] ?? {key:p.key, state:'pending'});
   await writeJson(join(runDir, 'plan.json'), {
@@ -302,7 +344,9 @@ export async function runBatch(task, runDir, {
     .map(r => ({key:r.key, state:r.state, stage:r.stage, reason:r.reason, page:r.viewer_page ?? r.article_page}));
   const summary = {run_dir:runDir, requested:papers.length,
     saved:records.filter(r => r.state === 'saved').length,
+    pacing:pacer.report,
     needs_user:pick('human_verification_required'), needs_agent:pick('needs_agent', 'error'),
+    rate_limited:pick('rate_limited'),
     capture_failed:pick('capture_failed'), not_attempted:pick('skipped_halted', 'paused_user_control', 'pending'),
     recovered_candidates:status.recovered.length, recovery_errors:recoveryErrors, halted,
     elapsed_ms:Date.now() - started};
